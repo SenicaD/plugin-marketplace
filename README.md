@@ -1,6 +1,17 @@
 # senicad-tools
 
-A personal Claude Code marketplace. It holds three plugins: **factory**, **spec** and **domain**.
+A personal Claude Code marketplace. It holds four plugins: **factory**, **spec**, **domain** and **new-features**.
+
+## new-features
+
+```
+/plugin install new-features@senicad-tools
+/new-features [days]    themed digest of Claude Code changes, default last 30 days
+```
+
+Fetches the official `CHANGELOG.md` from `anthropics/claude-code`. The changelog has no
+dates, so release dates come from the GitHub releases API. Requires `python3` and network
+access; no authentication.
 
 ## domain
 
