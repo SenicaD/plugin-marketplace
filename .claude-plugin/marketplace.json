@@ -24,6 +24,11 @@
       "name": "new-features",
       "source": "./plugins/new-features",
       "description": "What's new in Claude Code: a themed digest of the official changelog for the last N days."
+    },
+    {
+      "name": "start",
+      "source": "./plugins/start",
+      "description": "Start a project's stack from a checked-in manifest: all-local or a dev profile against shared resources, with a wizard to create the manifest."
     }
   ]
 }

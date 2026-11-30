@@ -1,0 +1,7 @@
+{
+  "name": "start",
+  "version": "0.1.0",
+  "description": "Start a project's stack from a checked-in manifest: local resources, or a dev profile that connects to shared ones. Includes a wizard that creates the manifest.",
+  "author": { "name": "SenicaD" },
+  "keywords": ["start", "dev", "stack", "docker", "local"]
+}

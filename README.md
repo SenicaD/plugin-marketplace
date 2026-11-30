@@ -1,6 +1,27 @@
 # senicad-tools
 
-A personal Claude Code marketplace. It holds four plugins: **factory**, **spec**, **domain** and **new-features**.
+A personal Claude Code marketplace. It holds five plugins: **factory**, **spec**, **domain**, **new-features** and **start**.
+
+## start
+
+Starts a project's stack from a manifest checked into the repo (`.claude/start.toml`), and
+starts the processes itself. Each service is `local` (started here) or `remote` (already
+running, e.g. the shared dev DB); a profile picks one per service, so `/start local` runs
+everything on your machine and `/start dev` can use the dev DB with a local API and UI.
+
+```
+/plugin install start@senicad-tools
+/start [profile] [svc=local|remote|none ...]   preflight, setup, start, health-check
+/start create                                  wizard: scans the repo, asks questions, writes the manifest
+/start update                                  find drift between the manifest and the repo, propose edits
+/start status | stop | logs <svc> | reset <svc>
+```
+
+Remote resources are read-only by default: setup steps that write to a remote service
+(migrations, seeding) are skipped unless you explicitly confirm. Secrets are read from env
+vars or `.start/secrets.env`, never printed, and redacted from log tails. Requires
+`python3` 3.11+. Schema: `plugins/start/skills/start/references/manifest.md`; example:
+`plugins/start/examples/themis.start.toml`.
 
 ## new-features
 
