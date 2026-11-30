@@ -1,0 +1,7 @@
+{
+  "name": "new-features",
+  "version": "0.1.0",
+  "description": "Quickly see what is new in Claude Code, from the official changelog, for the last N days.",
+  "author": { "name": "SenicaD" },
+  "keywords": ["claude-code", "changelog", "release-notes"]
+}

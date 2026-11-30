@@ -19,6 +19,11 @@
       "name": "domain",
       "source": "./plugins/domain",
       "description": "Company domain knowledge: look up systems, concepts and flows from the domain-knowledge repo and capture new facts through PRs."
+    },
+    {
+      "name": "new-features",
+      "source": "./plugins/new-features",
+      "description": "What's new in Claude Code: a themed digest of the official changelog for the last N days."
     }
   ]
 }
