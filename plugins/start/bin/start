@@ -1,0 +1,1004 @@
+#!/usr/bin/env python3
+"""start: bring up a project's stack from a checked-in manifest (.claude/start.toml).
+
+Every service has a *source*: `local` (this tool starts it) or `remote` (it already runs
+somewhere; this tool only checks it is reachable and points dependents at it). A *profile*
+picks a source per service, e.g. `local` (everything here) or `dev` (shared dev DB, local
+API and UI). Per-run overrides: `up dev api=remote web=none`.
+
+Commands (all accept --project DIR and, where it makes sense, --json):
+  scan                       repo facts for the create wizard (compose, package.json, env examples, tools)
+  validate                   check the manifest
+  drift                      compare the manifest with what the repo looks like now (for `update`)
+  plan [PROFILE] [svc=src..] resolve and print what `up` would do; nothing is started
+  up   [PROFILE] [svc=src..] preflight, setup steps, start, health-check
+  status                     what is running and healthy
+  stop [svc ..]              stop what `up` started (never what was already running)
+  logs SERVICE [-n N]        redacted tail of a service log
+  reset SERVICE --yes        run a local service's `reset` command (destructive; refused for remote)
+
+Safety rules built in: remote sources never get setup/reset steps; a setup step that declares
+`writes_to` a remote service is skipped unless --allow-remote-writes --yes; secrets are read
+from the environment or .start/secrets.env, never printed, and redacted from log tails.
+Stdlib only (Python 3.11+).
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import re
+import shutil
+import signal
+import socket
+import subprocess
+import sys
+import time
+import tomllib
+import urllib.error
+import urllib.parse
+import urllib.request
+from pathlib import Path
+
+MANIFEST = ".claude/start.toml"
+STATE_DIR = ".start"
+SOURCES = ("local", "remote", "none")
+PREFLIGHT_KINDS = {"command", "cmd_ok", "node_major", "file_has", "env_set", "python_min"}
+SECRETISH = re.compile(r"(TOKEN|SECRET|PASSWORD|PASSWD|PASS|KEY|CREDENTIAL|DATABASE_URL|_URL$)", re.I)
+CRED_URL = re.compile(r"(://)([^/\s:@]+):([^@\s]+)@")
+
+
+class Fail(Exception):
+    def __init__(self, msg: str, code: int = 1):
+        super().__init__(msg)
+        self.code = code
+
+
+# --------------------------------------------------------------------------- helpers
+
+def out(msg: str = "") -> None:
+    print(msg, flush=True)
+
+
+def find_root(start: str | None, need_manifest: bool) -> Path:
+    p = Path(start or os.getcwd()).resolve()
+    for d in [p, *p.parents]:
+        if (d / MANIFEST).is_file():
+            return d
+    if need_manifest:
+        raise Fail(f"No {MANIFEST} found from {p}. Run /start create to make one.")
+    try:
+        top = subprocess.run(["git", "-C", str(p), "rev-parse", "--show-toplevel"], capture_output=True, text=True)
+        if top.returncode == 0 and top.stdout.strip():
+            return Path(top.stdout.strip())
+    except FileNotFoundError:
+        pass
+    return p
+
+
+def load_manifest(root: Path) -> dict:
+    f = root / MANIFEST
+    if not f.is_file():
+        raise Fail(f"No {MANIFEST} in {root}. Run /start create to make one.")
+    try:
+        return tomllib.loads(f.read_text())
+    except tomllib.TOMLDecodeError as e:
+        raise Fail(f"{MANIFEST} is not valid TOML: {e}")
+
+
+def state_dir(root: Path) -> Path:
+    d = root / STATE_DIR
+    (d / "logs").mkdir(parents=True, exist_ok=True)
+    gi = d / ".gitignore"
+    if not gi.exists():
+        gi.write_text("*\n")  # the state dir ignores itself, so secrets/logs can never be committed
+    return d
+
+
+def read_state(root: Path) -> dict:
+    f = root / STATE_DIR / "state.json"
+    if f.is_file():
+        try:
+            return json.loads(f.read_text())
+        except json.JSONDecodeError:
+            pass
+    return {"profile": None, "services": {}}
+
+
+def write_state(root: Path, st: dict) -> None:
+    (state_dir(root) / "state.json").write_text(json.dumps(st, indent=2))
+
+
+def load_secrets(root: Path) -> dict[str, str]:
+    """Process env plus .start/secrets.env (KEY=VALUE lines). Env wins."""
+    vals: dict[str, str] = {}
+    f = root / STATE_DIR / "secrets.env"
+    if f.is_file():
+        for line in f.read_text().splitlines():
+            line = line.strip()
+            if line and not line.startswith("#") and "=" in line:
+                k, v = line.split("=", 1)
+                vals[k.strip()] = v.strip().strip("'\"")
+    vals.update({k: v for k, v in os.environ.items()})
+    return vals
+
+
+class Redactor:
+    def __init__(self, secrets: dict[str, str], extra: list[str] | None = None):
+        self.values = {v for k, v in secrets.items() if SECRETISH.search(k) and len(v) >= 4}
+        self.values.update(v for v in (extra or []) if len(v) >= 4)
+
+    def __call__(self, text: str) -> str:
+        for v in sorted(self.values, key=len, reverse=True):
+            text = text.replace(v, "***")
+        return CRED_URL.sub(r"\1***:***@", text)
+
+
+def tcp_open(host: str, port: int, timeout: float = 1.5) -> bool:
+    try:
+        with socket.create_connection((host, port), timeout=timeout):
+            return True
+    except OSError:
+        return False
+
+
+def http_ok(url: str, timeout: float = 3.0) -> bool:
+    try:
+        with urllib.request.urlopen(url, timeout=timeout) as r:
+            return 200 <= r.status < 400
+    except urllib.error.HTTPError as e:
+        return e.code < 400
+    except Exception:
+        return False
+
+
+def pid_alive(pid: int | None) -> bool:
+    if not pid:
+        return False
+    try:
+        os.kill(pid, 0)
+        return True
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+
+
+# --------------------------------------------------------------------------- validation
+
+def validate(m: dict, root: Path) -> tuple[list[str], list[str]]:
+    errs: list[str] = []
+    warns: list[str] = []
+    if m.get("version") != 1:
+        errs.append("version must be 1")
+    svcs = m.get("services")
+    if not isinstance(svcs, dict) or not svcs:
+        errs.append("[services.*] is missing or empty")
+        return errs, warns
+    names = set(svcs)
+    for n, s in svcs.items():
+        for d in s.get("depends_on", []):
+            if d not in names:
+                errs.append(f"services.{n}.depends_on: unknown service '{d}'")
+        loc, rem = s.get("local"), s.get("remote")
+        if not loc and not rem:
+            errs.append(f"services.{n}: needs a [services.{n}.local] and/or [services.{n}.remote]")
+        if loc:
+            mode = loc.get("mode", "daemon")
+            if mode not in ("daemon", "command"):
+                errs.append(f"services.{n}.local.mode must be 'daemon' or 'command'")
+            if not loc.get("start"):
+                errs.append(f"services.{n}.local.start is required")
+            if not loc.get("health"):
+                errs.append(f"services.{n}.local.health is required (tcp, http or cmd)")
+            else:
+                errs += health_errors(f"services.{n}.local.health", loc["health"])
+            if mode == "command" and not loc.get("stop"):
+                warns.append(f"services.{n}.local: mode=command without 'stop'; /start stop cannot stop it")
+            if loc.get("cwd") and not (root / loc["cwd"]).is_dir():
+                warns.append(f"services.{n}.local.cwd '{loc['cwd']}' does not exist")
+            for i, st in enumerate(loc.get("setup", [])):
+                if not st.get("cmd") or not st.get("name"):
+                    errs.append(f"services.{n}.local.setup[{i}] needs name and cmd")
+                for w in st.get("writes_to", []):
+                    if w not in names:
+                        errs.append(f"services.{n}.local.setup[{i}].writes_to: unknown service '{w}'")
+        if rem:
+            if not (rem.get("url") or rem.get("url_env")):
+                errs.append(f"services.{n}.remote needs 'url' or 'url_env'")
+            if rem.get("url_env") and not (rem.get("guard_contains") or rem.get("guard_deny")):
+                warns.append(f"services.{n}.remote uses url_env with no guard (guard_contains or guard_deny); any reachable URL will be accepted")
+            for bad in ("setup", "reset", "start", "stop"):
+                if bad in rem:
+                    errs.append(f"services.{n}.remote.{bad}: remote sources never run commands")
+            if rem.get("health"):
+                errs += health_errors(f"services.{n}.remote.health", rem["health"])
+        for src in (loc, rem):
+            for k, v in ((src or {}).get("provides_env", {}) | (src or {}).get("env", {})).items():
+                if not isinstance(v, str):
+                    errs.append(f"services.{n}: env value for {k} must be a string")
+    # cycles
+    seen: dict[str, int] = {}
+
+    def visit(n: str, path: list[str]) -> None:
+        if seen.get(n) == 2:
+            return
+        if seen.get(n) == 1:
+            errs.append("dependency cycle: " + " -> ".join(path + [n]))
+            return
+        seen[n] = 1
+        for d in svcs[n].get("depends_on", []):
+            if d in svcs:
+                visit(d, path + [n])
+        seen[n] = 2
+
+    for n in svcs:
+        visit(n, [])
+    profiles = m.get("profiles", {})
+    if not profiles:
+        errs.append("[profiles.*] is missing; define at least 'local'")
+    for pn, pv in profiles.items():
+        for sn, src in pv.items():
+            if sn not in names:
+                errs.append(f"profiles.{pn}: unknown service '{sn}'")
+            elif src not in SOURCES:
+                errs.append(f"profiles.{pn}.{sn}: must be local, remote or none")
+            elif src in ("local", "remote") and not svcs[sn].get(src):
+                errs.append(f"profiles.{pn}.{sn} = {src} but services.{sn} has no {src} source")
+        for sn in names - set(pv):
+            warns.append(f"profiles.{pn}: service '{sn}' not listed; it will not be started")
+    if m.get("default_profile") and m["default_profile"] not in profiles:
+        errs.append(f"default_profile '{m['default_profile']}' is not a profile")
+    for i, p in enumerate(m.get("preflight", [])):
+        if p.get("kind") not in PREFLIGHT_KINDS:
+            errs.append(f"preflight[{i}].kind must be one of {sorted(PREFLIGHT_KINDS)}")
+        if not p.get("id"):
+            errs.append(f"preflight[{i}].id is required")
+    raw = (root / MANIFEST).read_text()
+    if CRED_URL.search(raw):
+        errs.append("the manifest contains a URL with an inline user:password; move it to an env var and use url_env")
+    return errs, warns
+
+
+def health_errors(where: str, h: dict) -> list[str]:
+    t = h.get("type")
+    if t == "tcp" and not h.get("port"):
+        return [f"{where}: tcp needs port"]
+    if t == "http" and not h.get("url"):
+        return [f"{where}: http needs url"]
+    if t == "cmd" and not h.get("cmd"):
+        return [f"{where}: cmd needs cmd"]
+    if t not in ("tcp", "http", "cmd"):
+        return [f"{where}: type must be tcp, http or cmd"]
+    return []
+
+
+# --------------------------------------------------------------------------- resolve
+
+def parse_overrides(items: list[str]) -> tuple[str | None, dict[str, str]]:
+    profile, ov = None, {}
+    for it in items:
+        if "=" in it:
+            k, v = it.split("=", 1)
+            if v not in SOURCES:
+                raise Fail(f"override {it}: source must be local, remote or none")
+            ov[k] = v
+        elif profile is None:
+            profile = it
+        else:
+            raise Fail(f"unexpected argument '{it}'")
+    return profile, ov
+
+
+def topo(svcs: dict) -> list[str]:
+    order: list[str] = []
+
+    def visit(n: str) -> None:
+        if n in order:
+            return
+        for d in svcs[n].get("depends_on", []):
+            visit(d)
+        order.append(n)
+
+    for n in svcs:
+        visit(n)
+    return order
+
+
+def resolve(m: dict, profile: str | None, overrides: dict[str, str]) -> tuple[str, dict[str, str]]:
+    profiles = m["profiles"]
+    profile = profile or m.get("default_profile") or ("local" if "local" in profiles else next(iter(profiles)))
+    if profile not in profiles:
+        raise Fail(f"unknown profile '{profile}'. Profiles: {', '.join(profiles)}")
+    chosen = dict(profiles[profile])
+    for k, v in overrides.items():
+        if k not in m["services"]:
+            raise Fail(f"override for unknown service '{k}'")
+        if v in ("local", "remote") and not m["services"][k].get(v):
+            raise Fail(f"service '{k}' has no {v} source")
+        chosen[k] = v
+    for sn, src in chosen.items():
+        if src == "none":
+            continue
+        for d in m["services"][sn].get("depends_on", []):
+            if chosen.get(d, "none") == "none":
+                raise Fail(f"'{sn}' ({src}) depends on '{d}', which is not part of this run. Add {d}=local or {d}=remote.")
+    return profile, {n: chosen[n] for n in topo(m["services"]) if chosen.get(n, "none") != "none"}
+
+
+def expand(value: str, secrets: dict[str, str], ctx: dict[str, str]) -> str:
+    def sub(mo: re.Match) -> str:
+        k = mo.group(1)
+        if k not in secrets or secrets[k] == "":
+            raise Fail(f"{k} is not set. Export it, or add {k}=... to {STATE_DIR}/secrets.env (gitignored).")
+        return secrets[k]
+
+    value = re.sub(r"\$\{(\w+)\}", sub, value)
+    for k, v in ctx.items():
+        value = value.replace("{" + k + "}", v)
+    return value
+
+
+def source_cfg(m: dict, name: str, src: str) -> dict:
+    return m["services"][name][src]
+
+
+def remote_target(m: dict, name: str, secrets: dict[str, str]) -> dict:
+    """url (never printed if from url_env), host, port, scheme."""
+    r = source_cfg(m, name, "remote")
+    if r.get("url_env"):
+        url = secrets.get(r["url_env"], "")
+        if not url:
+            raise Fail(f"{r['url_env']} is not set (needed for the remote '{name}'). Export it or add it to {STATE_DIR}/secrets.env.")
+        secret = True
+    else:
+        url, secret = r["url"], False
+    u = urllib.parse.urlparse(url.replace("+asyncpg", "").replace("+psycopg", ""))
+    port = u.port or {"https": 443, "http": 80, "postgresql": 5432, "postgres": 5432}.get(u.scheme, 0)
+    for bad in r.get("guard_deny", []):  # works with bare IPs, unlike guard_contains
+        if bad.lower() in ((u.hostname or "") + (u.path or "")).lower():
+            raise Fail(f"remote '{name}' refused: host/database name contains '{bad}' (host={u.hostname}, db={u.path.lstrip('/') or '-'}). Not connecting.")
+    guard = r.get("guard_contains")
+    if guard:
+        hay = ((u.hostname or "") + (u.path or "")).lower()
+        if guard.lower() not in hay:
+            raise Fail(f"remote '{name}' refused: host/database name must contain '{guard}' (host={u.hostname}, db={u.path.lstrip('/') or '-'}). Not connecting.")
+    display = (f"{u.hostname}:{port}" + (f"/{u.path.lstrip('/')}" if u.path.strip("/") else "")) if secret else url
+    return {"url": url, "secret": secret, "host": u.hostname or "", "port": port, "scheme": u.scheme,
+            "db": u.path.lstrip("/"), "display": display}
+
+
+def service_env(m: dict, name: str, src: str, plan: dict[str, str], secrets: dict[str, str],
+                used: list[str]) -> dict[str, str]:
+    env = {k: expand(v, secrets, {}) for k, v in m.get("env", {}).items()}
+    cfg = source_cfg(m, name, src)
+    env.update({k: expand(v, secrets, {}) for k, v in cfg.get("env", {}).items()})
+    for dep in m["services"][name].get("depends_on", []):
+        dsrc = plan.get(dep)
+        if not dsrc:
+            continue
+        dcfg = source_cfg(m, dep, dsrc)
+        if dsrc == "remote":
+            t = remote_target(m, dep, secrets)
+            ctx = {"url": t["url"], "host": t["host"], "port": str(t["port"])}
+        else:
+            port = str(dcfg.get("port", ""))
+            ctx = {"url": f"http://localhost:{port}", "host": "localhost", "port": port}
+        for k, v in dcfg.get("provides_env", {}).items():
+            val = expand(v, secrets, ctx)
+            env[k] = val
+            used.append(val)
+    return env
+
+
+# --------------------------------------------------------------------------- preflight
+
+def run_preflight(m: dict, plan: dict[str, str], secrets: dict[str, str]) -> list[dict]:
+    results = []
+    active = {f"{n}.{s}" for n, s in plan.items()} | set(plan)
+    for p in m.get("preflight", []):
+        nb = p.get("needed_by")
+        if nb and not (set(nb) & active):
+            continue
+        kind, ok, detail = p["kind"], False, ""
+        if kind == "command":
+            ok = shutil.which(p["target"]) is not None
+            detail = f"{p['target']} not found on PATH"
+        elif kind == "cmd_ok":  # runs a command, needs exit 0 (e.g. `docker info`: a PATH shim can exist yet not work)
+            try:
+                ok = subprocess.run(p["target"], shell=True, capture_output=True, timeout=20).returncode == 0
+            except subprocess.TimeoutExpired:
+                ok = False
+            detail = f"`{p['target']}` failed"
+        elif kind == "node_major":
+            try:
+                v = subprocess.run(["node", "--version"], capture_output=True, text=True).stdout.strip()
+                ok = v.startswith(f"v{p['target']}.")
+                detail = f"node {v or 'missing'}, need {p['target']}"
+            except FileNotFoundError:
+                detail = "node not found"
+        elif kind == "python_min":
+            ok = sys.version_info >= tuple(int(x) for x in str(p["target"]).split("."))
+            detail = f"python {sys.version_info.major}.{sys.version_info.minor}, need >= {p['target']}"
+        elif kind == "file_has":
+            f = Path(os.path.expanduser(p["path"]))
+            ok = f.is_file() and p["contains"] in f.read_text(errors="ignore")  # content never printed
+            detail = f"{p['path']} has no entry matching the expected key"
+        elif kind == "env_set":
+            ok = bool(secrets.get(p["target"]))
+            detail = f"{p['target']} is not set"
+        results.append({"id": p["id"], "ok": ok, "detail": "" if ok else detail, "hint": p.get("hint", "")})
+    return results
+
+
+# --------------------------------------------------------------------------- health
+
+def local_health(m: dict, name: str, env: dict[str, str], root: Path) -> bool:
+    return check(source_cfg(m, name, "local")["health"], env, root / source_cfg(m, name, "local").get("cwd", "."))
+
+
+def check(h: dict, env: dict[str, str], cwd: Path) -> bool:
+    t = h["type"]
+    if t == "tcp":
+        return tcp_open(h.get("host", "localhost"), int(h["port"]))
+    if t == "http":
+        return http_ok(h["url"])
+    r = subprocess.run(h["cmd"], shell=True, cwd=cwd, env={**os.environ, **env}, capture_output=True, timeout=20)
+    return r.returncode == 0
+
+
+def remote_reachable(t: dict, rcfg: dict) -> bool:
+    h = rcfg.get("health")
+    if h:
+        return check(h, {}, Path("."))
+    if t["scheme"].startswith("http") and rcfg.get("health_path"):
+        return http_ok(t["url"].rstrip("/") + rcfg["health_path"])
+    return bool(t["host"]) and tcp_open(t["host"], t["port"], 4)
+
+
+# --------------------------------------------------------------------------- commands: plan / up
+
+def describe(m: dict, plan: dict[str, str], secrets: dict[str, str]) -> list[dict]:
+    rows = []
+    for n, src in plan.items():
+        cfg = source_cfg(m, n, src)
+        if src == "local":
+            rows.append({"service": n, "source": "local", "target": f"{cfg.get('cwd', '.')} $ {cfg['start']}",
+                         "port": cfg.get("port"), "setup": [s["name"] for s in cfg.get("setup", [])]})
+        else:
+            t = remote_target(m, n, secrets)
+            rows.append({"service": n, "source": "remote", "target": t["display"], "port": t["port"], "setup": []})
+    return rows
+
+
+def cmd_plan(args, root: Path, m: dict) -> int:
+    errs, warns = validate(m, root)
+    if errs:
+        raise Fail("manifest invalid:\n  " + "\n  ".join(errs))
+    profile, ov = parse_overrides(args.items)
+    profile, plan = resolve(m, profile, ov)
+    secrets = load_secrets(root)
+    rows = describe(m, plan, secrets)
+    pre = run_preflight(m, plan, secrets)
+    skipped = []
+    for n, src in plan.items():
+        if src == "local":
+            for st in source_cfg(m, n, "local").get("setup", []):
+                rem = [w for w in st.get("writes_to", []) if plan.get(w) == "remote"]
+                if rem:
+                    skipped.append(f"{n}/{st['name']} (writes to remote {', '.join(rem)})")
+    if args.json:
+        out(json.dumps({"profile": profile, "services": rows, "preflight": pre, "skipped_setup": skipped, "warnings": warns}, indent=2))
+        return 0
+    out(f"Profile: {profile}")
+    for r in rows:
+        extra = f"  setup: {', '.join(r['setup'])}" if r["setup"] else ""
+        out(f"  {r['service']:<8} {r['source']:<7} {r['target']}{extra}")
+    if skipped:
+        out("Skipped by the remote-write guard (needs --allow-remote-writes --yes): " + "; ".join(skipped))
+    bad = [p for p in pre if not p["ok"]]
+    out("Preflight: " + ("all clear" if not bad else f"{len(bad)} problem(s)"))
+    for p in pre:
+        if not p["ok"]:
+            out(f"  ✗ {p['id']}: {p['detail']}" + (f" - {p['hint']}" if p["hint"] else ""))
+    for w in warns:
+        out(f"  warning: {w}")
+    return 0 if not bad else 2
+
+
+def run_logged(cmd: str, cwd: Path, env: dict, logf: Path, timeout: int) -> int:
+    with open(logf, "wb") as fh:
+        os.chmod(logf, 0o600)
+        try:
+            return subprocess.run(cmd, shell=True, cwd=cwd, env={**os.environ, **env}, stdout=fh, stderr=subprocess.STDOUT,
+                                  timeout=timeout, stdin=subprocess.DEVNULL).returncode
+        except subprocess.TimeoutExpired:
+            return 124
+
+
+def tail(path: Path, n: int, redact: Redactor) -> str:
+    try:
+        lines = path.read_text(errors="replace").splitlines()[-n:]
+    except OSError:
+        return ""
+    return redact("\n".join(lines))
+
+
+def cmd_up(args, root: Path, m: dict) -> int:
+    errs, _ = validate(m, root)
+    if errs:
+        raise Fail("manifest invalid:\n  " + "\n  ".join(errs))
+    if args.allow_remote_writes and not args.yes:
+        raise Fail("--allow-remote-writes also needs --yes (confirm with the user first).")
+    profile, ov = parse_overrides(args.items)
+    profile, plan = resolve(m, profile, ov)
+    secrets = load_secrets(root)
+    sd = state_dir(root)
+    # validate remotes (guards) before anything starts
+    targets = {n: remote_target(m, n, secrets) for n, s in plan.items() if s == "remote"}
+    used_secret_values: list[str] = [t["url"] for t in targets.values() if t["secret"]]
+    redact = Redactor(secrets, used_secret_values)
+    out(f"Profile: {profile}")
+    for r in describe(m, plan, secrets):
+        out(f"  {r['service']:<8} {r['source']:<7} {r['target']}")
+    pre = run_preflight(m, plan, secrets)
+    bad = [p for p in pre if not p["ok"]]
+    if bad:
+        out("Preflight failed:")
+        for p in bad:
+            out(f"  ✗ {p['id']}: {p['detail']}" + (f"\n      {p['hint']}" if p["hint"] else ""))
+        return 2
+    if args.dry_run:
+        for n, src in plan.items():
+            if src == "local":
+                cfg = source_cfg(m, n, "local")
+                for st in cfg.get("setup", []):
+                    rem = [w for w in st.get("writes_to", []) if plan.get(w) == "remote"]
+                    if rem and not args.allow_remote_writes:
+                        out(f"  would skip setup {n}/{st['name']} (writes to remote {', '.join(rem)})")
+                        continue
+                    out(f"  would run setup {n}/{st['name']}: {st['cmd']}")
+                out(f"  would start {n}: {cfg['start']}")
+        out("Dry run: nothing was started.")
+        return 0
+
+    state = read_state(root)
+    state["profile"] = profile
+    state.setdefault("services", {})
+    summary = []
+    sensitive_ran: list[str] = []
+    for n, src in plan.items():
+        cfg = source_cfg(m, n, src)
+        if src == "remote":
+            t = targets[n]
+            if not remote_reachable(t, cfg):
+                raise Fail(f"remote '{n}' ({t['display']}) is not reachable. Check VPN/network and the address.", 3)
+            out(f"✓ {n}: remote {t['display']} reachable")
+            state["services"][n] = {"source": "remote", "managed": False}
+            summary.append((n, "remote", t["display"]))
+            continue
+        used: list[str] = []
+        env = service_env(m, n, "local", plan, secrets, used)
+        redact.values.update(v for v in used if len(v) >= 4)
+        cwd = root / cfg.get("cwd", ".")
+        already = local_health(m, n, env, root)
+        # setup steps
+        for st in cfg.get("setup", []):
+            sname = f"{n}/{st['name']}"
+            rem = [w for w in st.get("writes_to", []) if plan.get(w) == "remote"]
+            if rem and not args.allow_remote_writes:
+                out(f"- {sname}: skipped (would write to remote {', '.join(rem)}; pass --allow-remote-writes --yes to run)")
+                continue
+            if st.get("skip_if_exists") and (cwd / st["skip_if_exists"]).exists():
+                out(f"- {sname}: skipped ({st['skip_if_exists']} exists)")
+                continue
+            logf = sd / "logs" / f"setup-{n}-{re.sub(r'[^a-z0-9]+', '-', st['name'].lower())}.log"
+            out(f"→ {sname} ...")
+            rc = run_logged(st["cmd"], cwd, env, logf, int(st.get("timeout", 600)))
+            if rc != 0:
+                msg = f"setup step {sname} failed (exit {rc}). Log: {logf.relative_to(root)}"
+                if not st.get("sensitive"):
+                    msg += "\n" + tail(logf, 15, redact)
+                raise Fail(msg, 3)
+            if st.get("sensitive"):
+                sensitive_ran.append(sname)
+            out(f"✓ {sname}" + (f" (output kept in {logf.relative_to(root)}, not shown)" if st.get("sensitive") else ""))
+        if already:
+            out(f"✓ {n}: already running (left as is)")
+            prev = state["services"].get(n, {})
+            keep = prev.get("source") == "local" and prev.get("managed") and (prev.get("mode") == "command" or pid_alive(prev.get("pid")))
+            state["services"][n] = prev if keep else {"source": "local", "managed": False, "url": url_of(cfg)}
+            summary.append((n, "local (already running)", url_of(cfg)))
+            continue
+        port = cfg.get("port")
+        if port and tcp_open("localhost", int(port)):
+            raise Fail(f"{n}: port {port} is in use but the health check fails. Free it (e.g. `ss -ltnp | grep :{port}`) or stop what is there.", 3)
+        logf = sd / "logs" / f"{n}.log"
+        mode = cfg.get("mode", "daemon")
+        entry: dict = {"source": "local", "managed": True, "mode": mode, "cwd": str(cwd), "log": str(logf.relative_to(root)),
+                       "stop": cfg.get("stop"), "url": url_of(cfg)}
+        if mode == "daemon":
+            fh = open(logf, "wb")
+            os.chmod(logf, 0o600)
+            proc = subprocess.Popen(cfg["start"], shell=True, cwd=cwd, env={**os.environ, **env}, stdout=fh, stderr=subprocess.STDOUT,
+                                    stdin=subprocess.DEVNULL, start_new_session=True)
+            entry["pid"] = proc.pid
+            state["services"][n] = entry
+            write_state(root, state)
+            out(f"→ {n}: started (pid {proc.pid}), waiting for health ...")
+            deadline = time.time() + int(cfg.get("health_timeout", 60))
+            while time.time() < deadline:
+                if proc.poll() is not None:
+                    raise Fail(f"{n} exited with code {proc.returncode} before becoming healthy. Log tail:\n{tail(logf, 20, redact)}", 3)
+                if local_health(m, n, env, root):
+                    break
+                time.sleep(1)
+            else:
+                raise Fail(f"{n} did not become healthy in {cfg.get('health_timeout', 60)}s. Log tail:\n{tail(logf, 20, redact)}", 3)
+        else:
+            rc = run_logged(cfg["start"], cwd, env, logf, int(cfg.get("health_timeout", 120)))
+            if rc != 0:
+                raise Fail(f"{n}: start command failed (exit {rc}). Log tail:\n{tail(logf, 20, redact)}", 3)
+            state["services"][n] = entry
+            deadline = time.time() + int(cfg.get("health_timeout", 60))
+            while time.time() < deadline and not local_health(m, n, env, root):
+                time.sleep(1)
+            if not local_health(m, n, env, root):
+                raise Fail(f"{n} did not become healthy in {cfg.get('health_timeout', 60)}s. Log tail:\n{tail(logf, 20, redact)}", 3)
+        write_state(root, state)
+        out(f"✓ {n}: healthy")
+        summary.append((n, "local", url_of(cfg)))
+    write_state(root, state)
+    out("\nStack is up:")
+    for n, s, u in summary:
+        out(f"  {n:<8} {s:<24} {u or ''}")
+    notes = [f"  {sn}: output in {STATE_DIR}/logs (chmod 600), may contain credentials; open it yourself" for sn in sensitive_ran]
+    if notes:
+        out("Sensitive step output:\n" + "\n".join(notes))
+    out(f"Logs: {STATE_DIR}/logs/   Stop: start stop")
+    return 0
+
+
+def url_of(cfg: dict) -> str:
+    return cfg.get("url") or (f"localhost:{cfg['port']}" if cfg.get("port") else "")
+
+
+# --------------------------------------------------------------------------- status / stop / logs / reset
+
+def cmd_status(args, root: Path, m: dict) -> int:
+    st = read_state(root)
+    rows = []
+    secrets = load_secrets(root)
+    for n in topo(m["services"]):
+        s = st["services"].get(n, {})
+        src = s.get("source")
+        loc = m["services"][n].get("local")
+        healthy = None
+        if src == "remote":
+            try:
+                t = remote_target(m, n, secrets)
+                healthy = remote_reachable(t, m["services"][n]["remote"])
+            except Fail:
+                healthy = False
+        elif loc:
+            try:
+                healthy = local_health(m, n, {}, root)
+            except Exception:
+                healthy = False
+        rows.append({"service": n, "source": src or "-", "managed": s.get("managed", False),
+                     "pid": s.get("pid") if pid_alive(s.get("pid")) else None, "healthy": healthy,
+                     "url": s.get("url", "")})
+    if args.json:
+        out(json.dumps({"profile": st.get("profile"), "services": rows}, indent=2))
+        return 0
+    out(f"Last profile: {st.get('profile') or '-'}")
+    for r in rows:
+        mark = {True: "✓ healthy", False: "✗ down", None: "- not applicable"}[r["healthy"]]
+        out(f"  {r['service']:<8} {r['source']:<7} {mark:<18} {'managed pid ' + str(r['pid']) if r['pid'] else ('managed' if r['managed'] else 'not started by /start')}  {r['url']}")
+    return 0
+
+
+def cmd_stop(args, root: Path, m: dict) -> int:
+    st = read_state(root)
+    names = [n for n in reversed(topo(m["services"])) if (not args.services or n in args.services)]
+    for n in names:
+        s = st["services"].get(n)
+        if not s:
+            continue
+        if s.get("source") == "remote" or not s.get("managed"):
+            out(f"- {n}: {'remote, nothing to stop' if s.get('source') == 'remote' else 'was already running before /start; left running'}")
+            st["services"].pop(n, None)
+            continue
+        if s.get("mode") == "command":
+            if s.get("stop"):
+                rc = subprocess.run(s["stop"], shell=True, cwd=s["cwd"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode
+                out(f"{'✓' if rc == 0 else '✗'} {n}: stop command exit {rc}")
+            else:
+                out(f"- {n}: no stop command in the manifest; left running")
+        elif pid_alive(s.get("pid")):
+            try:
+                os.killpg(s["pid"], signal.SIGTERM)
+            except ProcessLookupError:
+                pass
+            for _ in range(20):
+                if not pid_alive(s["pid"]):
+                    break
+                time.sleep(0.5)
+            else:
+                try:
+                    os.killpg(s["pid"], signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+            out(f"✓ {n}: stopped")
+        else:
+            out(f"- {n}: not running")
+        st["services"].pop(n, None)
+    write_state(root, st)
+    return 0
+
+
+def cmd_logs(args, root: Path, m: dict) -> int:
+    redact = Redactor(load_secrets(root))
+    f = root / STATE_DIR / "logs" / f"{args.service}.log"
+    if not f.is_file():
+        raise Fail(f"no log for '{args.service}' at {f.relative_to(root)}")
+    out(tail(f, args.n, redact))
+    return 0
+
+
+def cmd_reset(args, root: Path, m: dict) -> int:
+    n = args.service
+    if n not in m["services"]:
+        raise Fail(f"unknown service '{n}'")
+    st = read_state(root)
+    if st.get("services", {}).get(n, {}).get("source") == "remote":
+        raise Fail(f"'{n}' is a remote source in the current run; reset is refused for remote resources.")
+    loc = m["services"][n].get("local")
+    if not loc or not loc.get("reset"):
+        raise Fail(f"services.{n}.local has no 'reset' command")
+    if not args.yes:
+        raise Fail(f"reset runs `{loc['reset']}` and destroys local data for '{n}'. Confirm with the user, then re-run with --yes.")
+    rc = subprocess.run(loc["reset"], shell=True, cwd=root / loc.get("cwd", ".")).returncode
+    out(f"reset exit {rc}")
+    return rc
+
+
+# --------------------------------------------------------------------------- scan / drift
+
+def walk(root: Path, names: set[str], depth: int = 3):
+    for dp, dn, fn in os.walk(root):
+        rel = Path(dp).relative_to(root)
+        dn[:] = [d for d in dn if d not in {"node_modules", ".git", ".venv", "venv", "dist", ".nuxt", ".output", ".start", "__pycache__", ".data"}]
+        if len(rel.parts) > depth:
+            dn[:] = []
+            continue
+        for f in fn:
+            if f in names:
+                yield Path(dp) / f
+
+
+def scan(root: Path) -> dict:
+    res: dict = {"root": str(root), "manifest_exists": (root / MANIFEST).is_file()}
+    comp = []
+    for f in sorted(list(root.glob("docker-compose*.y*ml")) + list(root.glob("compose*.y*ml"))):
+        text = f.read_text(errors="replace")
+        try:
+            import yaml  # optional
+
+            data = yaml.safe_load(text) or {}
+            for n, s in (data.get("services") or {}).items():
+                dep = s.get("depends_on") or []
+                comp.append({"file": f.name, "service": n, "image": s.get("image"), "build": bool(s.get("build")),
+                             "ports": [str(p) for p in s.get("ports", [])], "healthcheck": "healthcheck" in s,
+                             "depends_on": list(dep) if not isinstance(dep, str) else [dep]})
+        except ImportError:
+            cur = None
+            in_services = False
+            for line in text.splitlines():
+                if re.match(r"^services:\s*$", line):
+                    in_services = True
+                    continue
+                if in_services and re.match(r"^\S", line):
+                    in_services = False
+                mo = re.match(r"^  ([\w.-]+):\s*$", line) if in_services else None
+                if mo:
+                    cur = {"file": f.name, "service": mo.group(1), "image": None, "ports": [], "healthcheck": False, "depends_on": []}
+                    comp.append(cur)
+                elif cur is not None and in_services:
+                    if (im := re.match(r"^\s+image:\s*(\S+)", line)):
+                        cur["image"] = im.group(1)
+                    elif (pm := re.match(r'^\s+-\s*["\']?(\d+:\d+)', line)):
+                        cur["ports"].append(pm.group(1))
+                    elif "healthcheck:" in line:
+                        cur["healthcheck"] = True
+    res["compose"] = comp
+    nodes = []
+    for f in walk(root, {"package.json"}):
+        try:
+            pj = json.loads(f.read_text())
+        except json.JSONDecodeError:
+            continue
+        d = f.parent
+        scripts = pj.get("scripts", {})
+        nodes.append({"dir": str(d.relative_to(root)) or ".", "name": pj.get("name"),
+                      "scripts": {k: v for k, v in scripts.items() if re.search(r"dev|start|serve|preview|build|test", k)},
+                      "engines": pj.get("engines"), "nvmrc": (d / ".nvmrc").read_text().strip() if (d / ".nvmrc").is_file() else None,
+                      "framework": next((x for x in ("nuxt", "next", "vite", "vue", "react", "express", "@nestjs/core") if x in {**pj.get("dependencies", {}), **pj.get("devDependencies", {})}), None),
+                      "has_node_modules": (d / "node_modules").is_dir()})
+    res["node"] = nodes
+    py = []
+    for f in walk(root, {"pyproject.toml"}):
+        try:
+            pp = tomllib.loads(f.read_text())
+        except tomllib.TOMLDecodeError:
+            continue
+        d = f.parent
+        deps = [re.split(r"[<>=!~\[ ;]", x)[0].lower() for x in pp.get("project", {}).get("dependencies", [])]
+        py.append({"dir": str(d.relative_to(root)) or ".", "requires_python": pp.get("project", {}).get("requires-python"),
+                   "web": [x for x in ("fastapi", "uvicorn", "django", "flask", "starlette") if x in deps],
+                   "uv": (d / "uv.lock").is_file(), "alembic": (d / "alembic.ini").is_file(),
+                   "scripts": sorted(p.name for p in (d / "scripts").glob("*.py"))[:20] if (d / "scripts").is_dir() else [],
+                   "app_main": (d / "app" / "main.py").is_file(), "has_venv": (d / ".venv").is_dir()})
+    res["python"] = py
+    envs = []
+    for f in walk(root, {".env.example", ".env.sample", "env.example"}):
+        keys = []
+        for line in f.read_text(errors="replace").splitlines():
+            line = line.strip()
+            if line and not line.startswith("#") and "=" in line:
+                k = line.split("=", 1)[0].strip()
+                keys.append({"key": k, "secretish": bool(SECRETISH.search(k))})  # values intentionally omitted
+        envs.append({"file": str(f.relative_to(root)), "target_exists": (f.parent / ".env").is_file(), "keys": keys})
+    res["env_examples"] = envs
+    mk = []
+    for f in walk(root, {"Makefile", "justfile"}, 1):
+        mk.append({"file": f.name, "targets": re.findall(r"^([a-zA-Z][\w-]*):", f.read_text(errors="replace"), re.M)[:30]})
+    res["task_runners"] = mk
+    npmrc = []
+    home = Path.home() / ".npmrc"
+    htext = home.read_text(errors="ignore") if home.is_file() else ""
+    for f in walk(root, {".npmrc"}):
+        for line in f.read_text(errors="replace").splitlines():
+            mo = re.match(r"^(@[\w-]+):registry=(\S+)", line.strip())
+            if mo:
+                host = urllib.parse.urlparse(mo.group(2)).hostname or ""
+                npmrc.append({"scope": mo.group(1), "registry_host": host, "user_token_present": f"//{host}/:_authToken" in htext})
+    res["private_registries"] = npmrc
+    nv = subprocess.run(["node", "--version"], capture_output=True, text=True).stdout.strip() if shutil.which("node") else None
+    res["tools"] = {t: bool(shutil.which(t)) for t in ("docker", "node", "npm", "uv", "python3", "make", "just", "psql")} | {"node_version": nv}
+    return res
+
+
+def cmd_scan(args, root: Path, _m) -> int:
+    s = scan(root)
+    if args.json:
+        out(json.dumps(s, indent=2))
+        return 0
+    out(f"Project: {s['root']}   manifest: {'yes' if s['manifest_exists'] else 'no'}")
+    for c in s["compose"]:
+        out(f"  compose  {c['service']:<10} {c['image'] or 'build'}  ports {c['ports']}  healthcheck={c['healthcheck']}")
+    for n in s["node"]:
+        out(f"  node     {n['dir']:<8} {n['framework'] or '-'}  scripts {list(n['scripts'])}  nvmrc={n['nvmrc']}")
+    for p in s["python"]:
+        out(f"  python   {p['dir']:<8} web={p['web']} uv={p['uv']} alembic={p['alembic']} scripts={p['scripts']}")
+    for e in s["env_examples"]:
+        out(f"  env      {e['file']}  keys={[k['key'] for k in e['keys']]}  .env exists={e['target_exists']}")
+    for r in s["private_registries"]:
+        out(f"  registry {r['scope']} -> {r['registry_host']}  token in ~/.npmrc: {r['user_token_present']}")
+    out("  tools    " + ", ".join(f"{k}={v}" for k, v in s["tools"].items()))
+    return 0
+
+
+def cmd_drift(args, root: Path, m: dict) -> int:
+    s = scan(root)
+    d: list[str] = []
+    known_ports = set()
+    for n, sv in m["services"].items():
+        loc = sv.get("local") or {}
+        if loc.get("port"):
+            known_ports.add(str(loc["port"]))
+        cwd = root / loc.get("cwd", ".") if loc else None
+        if cwd and not cwd.is_dir():
+            d.append(f"services.{n}.local.cwd '{loc.get('cwd')}' no longer exists")
+    compose_names = {c["service"] for c in s["compose"]}
+    mentioned = " ".join(json.dumps(sv.get("local", {})) for sv in m["services"].values())
+    for c in s["compose"]:
+        if c["service"] not in mentioned:
+            d.append(f"compose service '{c['service']}' ({c['image'] or 'build'}) is not referenced by any manifest service")
+        for p in c["ports"]:
+            host = p.split(":")[0]
+            if host not in known_ports and host.isdigit():
+                d.append(f"compose service '{c['service']}' publishes port {host}, not declared in the manifest")
+    for sv_name, sv in m["services"].items():
+        for ref in re.findall(r"docker compose (?:up|stop|start|restart|logs|exec|run|build|pull)(?: -[\w-]+)* ([a-z][\w-]*)", json.dumps(sv.get("local", {}))):
+            if ref not in compose_names:
+                d.append(f"services.{sv_name} references compose service '{ref}' that no longer exists")
+    for nd in s["node"]:
+        for sv in m["services"].values():
+            loc = sv.get("local") or {}
+            if (loc.get("cwd", ".") == nd["dir"]):
+                mo = re.search(r"npm run ([\w:-]+)", loc.get("start", ""))
+                if mo and mo.group(1) not in nd["scripts"] and mo.group(1) not in json.loads((root / nd["dir"] / "package.json").read_text()).get("scripts", {}):
+                    d.append(f"npm script '{mo.group(1)}' in {nd['dir']} no longer exists")
+        want = (nd["nvmrc"] or "").lstrip("v").split(".")[0]
+        pf = [p for p in m.get("preflight", []) if p.get("kind") == "node_major"]
+        if want.isdigit() and pf and str(pf[0]["target"]) != want:
+            d.append(f"{nd['dir']}/.nvmrc says Node {want}, manifest preflight says {pf[0]['target']}")
+        elif want.isdigit() and not pf:
+            d.append(f"{nd['dir']}/.nvmrc says Node {want} but the manifest has no node_major preflight")
+    for e in s["env_examples"]:
+        if not e["target_exists"] and not re.search(r"\.env", mentioned):
+            d.append(f"{e['file']} exists but nothing in the manifest creates its .env")
+    for r in s["private_registries"]:
+        if not any(p.get("kind") == "file_has" and r["registry_host"] in p.get("contains", "") for p in m.get("preflight", [])):
+            d.append(f"private registry {r['registry_host']} ({r['scope']}) has no token preflight")
+    for p in s["python"]:
+        if p["alembic"] and "alembic" not in mentioned:
+            d.append(f"{p['dir']} has alembic.ini but the manifest runs no migration step")
+    if args.json:
+        out(json.dumps({"drift": d}, indent=2))
+    else:
+        out("No drift found." if not d else "Drift:\n  - " + "\n  - ".join(d))
+    return 0
+
+
+def cmd_validate(args, root: Path, m: dict) -> int:
+    errs, warns = validate(m, root)
+    if args.json:
+        out(json.dumps({"errors": errs, "warnings": warns}, indent=2))
+    else:
+        for e in errs:
+            out(f"error: {e}")
+        for w in warns:
+            out(f"warning: {w}")
+        out("Manifest is valid." if not errs else f"{len(errs)} error(s).")
+    return 1 if errs else 0
+
+
+# --------------------------------------------------------------------------- main
+
+def main() -> int:
+    ap = argparse.ArgumentParser(prog="start", description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("--project", help="project directory (default: search upward from cwd)")
+    sub = ap.add_subparsers(dest="cmd", required=True)
+
+    def add(name, fn, manifest=True, **kw):
+        p = sub.add_parser(name)
+        p.set_defaults(fn=fn, need_manifest=manifest)
+        if kw.get("json", True):
+            p.add_argument("--json", action="store_true")
+        return p
+
+    add("scan", cmd_scan, manifest=False)
+    add("validate", cmd_validate)
+    add("drift", cmd_drift)
+    for name, fn in (("plan", cmd_plan), ("up", cmd_up)):
+        p = add(name, fn)
+        p.add_argument("items", nargs="*", help="PROFILE and/or service=local|remote|none overrides")
+        if name == "up":
+            p.add_argument("--dry-run", action="store_true")
+            p.add_argument("--allow-remote-writes", action="store_true")
+            p.add_argument("--yes", action="store_true")
+    add("status", cmd_status)
+    p = add("stop", cmd_stop, json=False)
+    p.add_argument("services", nargs="*")
+    p = add("logs", cmd_logs, json=False)
+    p.add_argument("service")
+    p.add_argument("-n", type=int, default=40)
+    p = add("reset", cmd_reset, json=False)
+    p.add_argument("service")
+    p.add_argument("--yes", action="store_true")
+    args = ap.parse_args()
+    try:
+        root = find_root(args.project, args.need_manifest)
+        m = load_manifest(root) if args.need_manifest else None
+        return args.fn(args, root, m)
+    except Fail as e:
+        print(f"start: {e}", file=sys.stderr)
+        return e.code
+    except KeyboardInterrupt:
+        return 130
+
+
+if __name__ == "__main__":
+    sys.exit(main())
