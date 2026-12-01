@@ -1,6 +1,6 @@
 ---
 name: domain
-description: Company domain knowledge from the domain-knowledge repo. Use when the user asks what a company system, component, term or flow is, how systems relate or feed each other, or why something is the way it is, and before stating any such fact from memory. Also use when the user types /domain add, /domain curate, /domain sync or /domain check.
+description: Company domain knowledge from the domain-knowledge repo. Use when the user asks what a company system, component, term or flow is, how systems relate or feed each other, or why something is the way it is, and before stating any such fact from memory. Also use when the user types /domain add, /domain suggest, /domain curate, /domain sync or /domain check.
 ---
 
 # Domain knowledge
@@ -14,6 +14,7 @@ is not evidence about how ours work.
 ```
 /domain <question>      answer from the notes (also happens whenever a question needs company facts)
 /domain add <fact>      record a fact in the right note, through a pull request
+/domain suggest [area]  read the current repo and propose knowledge points worth recording
 /domain curate          turn inbox/ dumps into proper notes, through a pull request
 /domain sync            force an update of the local clone
 /domain check           run the validator and the index check
@@ -63,6 +64,38 @@ and stop; do not answer from memory instead.
 6. Run `$KB index` then `$KB validate`, fix what they report, and show the user the diff.
 7. Ask before publishing. On a yes: commit, push the branch and open a PR with `gh pr create`.
    Return the PR link. Do not merge.
+
+## /domain suggest [area]
+
+Read the repo you are working in (optionally narrowed to `area`, a path or topic) and propose
+facts worth adding to the knowledge repo. Everything until the user picks is read-only.
+
+1. `$KB path`, then read `index.md` and `relationships.md` in the clone so you know what is
+   already documented.
+2. Scan the current repo for company-level facts. Look at READMEs and docs, dependency
+   manifests, service/module layout, API routes and clients, queue/topic/table names,
+   docker-compose, Kubernetes and IaC files, and the *names* of config keys. For a large repo,
+   hand the sweep to an Explore agent and ask for evidence as `file:line`.
+3. Keep what crosses the repo's boundary or would surprise a newcomer: what this system is
+   and what it is for, what it feeds or depends on, protocols and interfaces between systems,
+   limits and sizing rules, terms and acronyms used in code and docs. Drop internals that
+   anyone can read off the code (function structure, helper libraries, formatting).
+4. For each candidate run `$KB lookup` and classify it: **new** (nothing), **extends** (the
+   note exists, the fact does not), **covered**, or **conflicts** (a note says something
+   different; quote both).
+5. Present at most ten, ranked by how useful and how uncertain, as a table: proposed fact in
+   one sentence, target note (existing or new, and its type), classification, evidence
+   (`file:line`), confidence. Say clearly that every item is *inferred from code*, not
+   confirmed. Mention covered items only as a count.
+6. Ask which to record. For the chosen ones follow `/domain add` from step 4 with these
+   differences: inferred facts go under **Open questions** (new notes get
+   `status: uncertain`), `Sources` records `inferred from <repo>@<short-sha>: <path>`, and
+   `verified` is not touched. Tell the user who could confirm each one, if the code names
+   an owner team. Conflicts are shown to the user and never written as edits.
+
+Do not state what a component is *for* from its name alone; say what the code shows and
+leave the purpose as an open question. Take names only from config and environment files,
+never values, and never propose hostnames, IPs or credentials.
 
 ## /domain curate
 

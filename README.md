@@ -44,6 +44,7 @@ reads it and helps grow it.
 /plugin install domain@senicad-tools
 /domain <question>    answer from the notes, citing them; says "not documented" rather than guess
 /domain add <fact>    record a fact in the right note, through a pull request
+/domain suggest      read the current repo and propose knowledge points worth recording
 /domain curate        turn inbox dumps into proper notes, through a pull request
 /domain sync          update the local clone
 /domain check         validate the notes and the generated index
