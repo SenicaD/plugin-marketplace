@@ -212,8 +212,9 @@ def take(job):
     """Claim a job for this session, or refuse when a live session holds it."""
     path = job_dir(job["id"]) / "claim.json"
     state, c = claim_state(path)
-    require(state != "other", f"{job['id']} is held by session {c['owner'][:8]}; leave it to that window "
-                              f"(it frees up when that session ends)")
+    if state == "other":
+        raise Refused(f"{job['id']} is held by session {c['owner'][:8]}; leave it to that window "
+                      f"(it frees up when that session ends)")
     write_claim(path)
     return job
 
