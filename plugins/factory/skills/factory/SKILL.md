@@ -18,6 +18,7 @@ tell the user; never work around it.
 /factory run <n>      run one issue now
 /factory solo [<n>] [--merge]   do the work yourself in this window, no other agents
 /factory review [--all|--since-last]   where does the pipeline churn? suggestions to review with the user
+/factory ui-start     start the dashboard in tmux now (also done by `run`); safe mid-run
 /factory <anything>   talk to the factory: ask about jobs, give feedback, file a feature
 ```
 
@@ -200,8 +201,31 @@ session holds; that message is the answer, never a reason to work around it.
 `job summary` shows which session holds each job. Claims are released when a
 job is merged, rejected or waiting for a person.
 
+## Dashboard
+
+`/factory ui-start` runs this on its own, with no other effect on the queue or any job
+(use it when the dashboard wasn't started, or its session died, mid-run). `/factory run`
+runs it first.
+
+If `tmux` is not installed or `factory/dashboard.html` is missing, skip: say so for
+`ui-start`, and for `run` mention it in one line (suggest `/factory init`). The port is
+`ports.dashboard` from the effective config (default 5099); the session is named
+`factory-ui-<port>`:
+
+```
+tmux has-session -t factory-ui-<port> 2>/dev/null || \
+  tmux new-session -d -s factory-ui-<port> -c <repo>/factory \
+    "python3 -m http.server <port> --bind 127.0.0.1"
+```
+
+It serves `<repo>/factory/`, which is what the dashboard reads. If the port is taken
+by something else, the session exits at once; say so and carry on. Tell the user
+`Dashboard: http://localhost:<port>/dashboard.html (tmux attach -t factory-ui-<port>)`.
+Leave it running; never kill it yourself.
+
 ## /factory run
 
+0. Start the dashboard (**Dashboard**), unless it is already up.
 1. Run `factory-job queue`. Each line is `action  issue  job  stage  note`:
    `resume` (pick it up from its stage), `new` (no job yet), `hold` (no free
    slot), `wait` (needs the author or you) or `skip`. The script enforces
