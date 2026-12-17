@@ -353,11 +353,25 @@ def transcripts_dir():
     return config / "projects" / re.sub(r"[^A-Za-z0-9]", "-", str(REPO))
 
 
-def prompt_text(line):
-    content = json.loads(line)["message"]["content"]
+def parse_line(line):
+    """A transcript line as a dict, or None when it is blank or not JSON."""
+    try:
+        entry = json.loads(line)
+    except ValueError:
+        return None
+    return entry if isinstance(entry, dict) else None
+
+
+def prompt_text(entry):
+    """Text of a transcript entry's message; "" for entries that carry none
+    (summaries, snapshots and other bookkeeping lines)."""
+    msg = entry.get("message")
+    content = msg.get("content") if isinstance(msg, dict) else None
     if isinstance(content, str):
         return content
-    return " ".join(b.get("text", "") for b in content if isinstance(b, dict))
+    if isinstance(content, list):
+        return " ".join(b.get("text", "") for b in content if isinstance(b, dict))
+    return ""
 
 
 def cost_usd(job):
@@ -373,12 +387,21 @@ def cost_usd(job):
     total = 0.0
     for path in transcripts_dir().glob("*/subagents/agent-*.jsonl"):
         with path.open() as f:
-            first = f.readline()
-            if not first or needle not in prompt_text(first):
+            # The prompt is the first line that carries a message; bookkeeping
+            # lines may come before it.
+            prompt = ""
+            for line in f:
+                entry = parse_line(line)
+                prompt = prompt_text(entry) if entry else ""
+                if prompt:
+                    break
+            if needle not in prompt:
                 continue
             usage_by_message = {}
             for line in f:
-                entry = json.loads(line)
+                entry = parse_line(line)
+                if entry is None:
+                    continue
                 msg = entry.get("message")
                 if entry.get("type") == "assistant" and isinstance(msg, dict) and msg.get("usage"):
                     usage_by_message[msg["id"]] = (msg["model"], msg["usage"])
